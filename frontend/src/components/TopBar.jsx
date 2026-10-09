@@ -15,7 +15,7 @@ function TopBar({ showPreview, setShowPreview }) {
       {/* Left: Brand + Back to Dashboard + Project Title */}
       <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
         <button
-          onClick={() => navigate("/")}
+          onClick={() => navigate("/dashboard")}
           title="Back to Dashboard"
           className="flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-400 transition-colors hover:bg-white/10 hover:text-white cursor-pointer shrink-0"
         >

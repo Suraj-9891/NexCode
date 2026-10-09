@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from "motion/react";
-import { FiFolder, FiStar, FiZap, FiChevronRight } from "react-icons/fi";
+import { FiFolder, FiStar, FiZap, FiChevronRight, FiHome } from "react-icons/fi";
 import { BsCoin } from "react-icons/bs";
 import { RiSparklingFill } from "react-icons/ri";
 import { useNavigate } from 'react-router-dom';
@@ -16,6 +16,20 @@ function SideBar({ activeSession, setActiveSession }) {
       {/* Navigation Sections */}
       <div className="flex flex-col gap-1.5">
         <span className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+          Navigation
+        </span>
+
+        {/* Home Link */}
+        <motion.div
+          whileTap={{ scale: 0.98 }}
+          onClick={() => navigate("/")}
+          className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] font-medium text-slate-600 hover:bg-slate-100/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.04] dark:hover:text-slate-200 cursor-pointer transition-all"
+        >
+          <FiHome className="text-[16px] text-slate-400 dark:text-slate-500" />
+          <span>Home Page</span>
+        </motion.div>
+
+        <span className="px-2 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
           Workspaces
         </span>
 

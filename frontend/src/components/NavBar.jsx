@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { FiMoon, FiLogOut, FiChevronDown } from "react-icons/fi";
+import { Link, useNavigate } from 'react-router-dom';
+import { FiMoon, FiLogOut, FiChevronDown, FiHome } from "react-icons/fi";
 import { IoSunnyOutline, IoSparkles } from "react-icons/io5";
 import { RiShieldUserLine } from "react-icons/ri";
 import { useDispatch, useSelector } from 'react-redux';
@@ -12,6 +13,7 @@ function NavBar() {
   const [isDark, setIsDark] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef(null);
+  const navigate = useNavigate();
   const dispatch = useDispatch();
   const { userData } = useSelector((state) => state.user);
 
@@ -37,6 +39,7 @@ function NavBar() {
     } finally {
       dispatch(setUserData(null));
       setMenuOpen(false);
+      navigate('/');
     }
   };
 
@@ -81,7 +84,9 @@ function NavBar() {
   return (
     <header className="relative z-40 w-full h-16 shrink-0 bg-white/80 dark:bg-[#07070c]/80 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/[0.07] flex items-center justify-between px-4 sm:px-6 font-sans transition-colors duration-300">
       {/* Brand Identity */}
-      <NexCodeLogo size="lg" showSubtitle={true} subtitle="Cloud Workspace" />
+      <Link to="/" title="NexCode Home" className="cursor-pointer">
+        <NexCodeLogo size="lg" showSubtitle={true} subtitle="Cloud Workspace" />
+      </Link>
 
       {/* Right Navigation Controls */}
       <div className="flex items-center gap-2.5 shrink-0">
@@ -159,6 +164,18 @@ function NavBar() {
                     Active Session
                   </span>
                   <RiShieldUserLine className="text-[13px] text-slate-400" />
+                </div>
+
+                {/* Visit Home Page link */}
+                <div className="p-1.5 border-b border-slate-100 dark:border-white/[0.04]">
+                  <Link
+                    to="/"
+                    onClick={() => setMenuOpen(false)}
+                    className="flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] rounded-xl transition-colors"
+                  >
+                    <FiHome className="text-[15px] text-indigo-500" />
+                    <span>Visit Home Page</span>
+                  </Link>
                 </div>
 
                 {/* Logout Action Button */}
