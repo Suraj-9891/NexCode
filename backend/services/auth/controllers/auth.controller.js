@@ -6,6 +6,10 @@ import redis from "../../../shared/redis/redis.js"
 export const login = async (req, res) => {
   try {
     const { token } = req.body
+    if (!token) {
+      return res.status(400).json({ message: "Firebase ID token is required" })
+    }
+
     const decoded = await getAuth(app).verifyIdToken(token)
 
     let user = await User.findOne({
@@ -15,9 +19,9 @@ export const login = async (req, res) => {
     if (!user) {
       user = await User.create({
         firebaseUid: decoded.uid,
-        name: decoded.name,
+        name: decoded.name || decoded.email?.split("@")[0] || "User",
         email: decoded.email,
-        avatar: decoded.picture
+        avatar: decoded.picture || ""
       })
     }
 
@@ -31,29 +35,51 @@ export const login = async (req, res) => {
       credits: user.credits
     }), "EX", 7 * 24 * 60 * 60)
 
+    const isProduction = process.env.NODE_ENV === "production" || 
+                         req.headers["x-forwarded-proto"] === "https" || 
+                         !req.hostname.includes("localhost")
 
     res.cookie("session", sessionId, {
       httpOnly: true,
-      secure: process.env.NODE_ENV==="production",
-      sameSite: process.env.NODE_ENV==="production"?"none":"strict",
+      secure: isProduction,
+      sameSite: isProduction ? "none" : "lax",
       maxAge: 7 * 24 * 60 * 60 * 1000
     })
-    return res.status(200).json(user)
+
+    const userObj = user.toObject ? user.toObject() : user
+    return res.status(200).json({
+      ...userObj,
+      token: sessionId
+    })
   } catch (error) {
-    return res.status(500).json({ message: `login error ${error}` })
+    console.error("[Auth Login Error]:", error?.message || error)
+    return res.status(500).json({ message: `login error ${error?.message || error}` })
   }
 }
 
 export const logout = async (req, res) => {
   try {
-    const sessionId = req.cookies?.session
+    const authHeader = req.headers["authorization"]
+    const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null
+    const sessionId = req.cookies?.session || bearerToken || req.headers["x-session-id"]
 
-    await redis.del(`session-${sessionId}`)
-    res.clearCookie("session")
+    if (sessionId) {
+      await redis.del(`session-${sessionId}`)
+    }
+
+    const isProduction = process.env.NODE_ENV === "production" || 
+                         req.headers["x-forwarded-proto"] === "https" || 
+                         !req.hostname.includes("localhost")
+
+    res.clearCookie("session", {
+      httpOnly: true,
+      secure: isProduction,
+      sameSite: isProduction ? "none" : "lax"
+    })
     return res.status(200).json({ message: "Logout successfully" })
 
   } catch (error) {
-    return res.status(500).json({ message: `logout error ${error}` })
+    return res.status(500).json({ message: `logout error ${error?.message || error}` })
   }
 }
 
