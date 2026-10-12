@@ -8,11 +8,13 @@ import os from "os"
 import path from "path"
 import fsSync from "fs"
 import { spawn as cpSpawn } from "child_process"
+import mongoose from "mongoose"
 import { 
   getProjectWorkspace, 
   syncTreeToDisk, 
   resolveWorkingDir, 
-  healWorkspaceLayout 
+  healWorkspaceLayout,
+  ensureWorkspaceExists
 } from "../../shared/workspace/workspaceManager.js"
 import { 
   allocateProjectPort, 
@@ -116,7 +118,8 @@ const getTree = async (projectId, userId) => {
   const response = await fetch(url, {
     headers: {
       "x-user-id": String(userId)
-    }
+    },
+    signal: AbortSignal.timeout(3500)
   })
 
   const text = await response.text()
@@ -135,23 +138,60 @@ const getTree = async (projectId, userId) => {
 }
 
 /**
- * Synchronizes project files from MongoDB to physical disk,
- * normalizes directory layout, and resolves the working directory.
+ * Synchronizes project files to physical disk with multi-tier resilience:
+ * 1. Primary: Fetches latest tree from File Service and writes to disk.
+ * 2. Fallback: If File Service is waking up / restarting, checks active disk workspace.
+ * 3. Fallback: If disk workspace is not yet populated, queries MongoDB directly via File model.
+ * 4. Guarantee: Always ensures the workspace directory exists, resolves cwd, and NEVER throws.
  */
 const syncProject = async (projectId, userId) => {
   console.log(`[Terminal Sync] Syncing project files for ${projectId}...`)
-  const tree = await getTree(projectId, userId)
+  let tree = null
+  let syncSource = "service"
 
-  // Write all tree files cleanly to the physical workspace
-  await syncTreeToDisk(projectId, tree)
+  try {
+    tree = await getTree(projectId, userId)
+    if (Array.isArray(tree) && tree.length > 0) {
+      await syncTreeToDisk(projectId, tree)
+    }
+  } catch (treeErr) {
+    console.warn(`[Terminal Sync] File Service unavailable (${treeErr.message}). Falling back to active disk / MongoDB...`)
+    syncSource = "disk_fallback"
+  }
+
+  const workspaceRoot = getProjectWorkspace(projectId)
+  const diskExists = fsSync.existsSync(workspaceRoot)
+  const diskHasFiles = diskExists && (fsSync.readdirSync(workspaceRoot).filter(f => f !== ".git").length > 0)
+
+  // If tree fetch failed and disk is empty or missing, try querying MongoDB directly
+  if (!diskHasFiles) {
+    try {
+      const FileModel = mongoose.models.File || (await import("../file/models/file.model.js")).default
+      if (FileModel && mongoose.connection.readyState === 1) {
+        const files = await FileModel.find({ projectId, isDeleted: false }).lean().exec()
+        if (files && files.length > 0) {
+          const { buildTree } = await import("../file/utils/buildTree.js")
+          const dbTree = buildTree(files)
+          await syncTreeToDisk(projectId, dbTree)
+          syncSource = "db_fallback"
+        }
+      }
+    } catch (dbErr) {
+      console.warn("[Terminal Sync] Direct DB query fallback warning:", dbErr.message)
+    }
+  }
+
+  // Ensure physical workspace directory exists
+  await ensureWorkspaceExists(projectId)
 
   // Resolve the canonical working directory containing package.json
   const cwd = await resolveWorkingDir(projectId)
 
-  console.log(`[Terminal Sync] Workspace ready. Working directory resolved to: ${cwd}`)
+  console.log(`[Terminal Sync] Workspace ready (source: ${syncSource}). Working directory resolved to: ${cwd}`)
   return {
-    tree,
-    root: cwd
+    tree: tree || [],
+    root: cwd,
+    source: syncSource
   }
 }
 
@@ -183,11 +223,11 @@ io.on("connection", (socket) => {
       const allocatedPort = await allocateProjectPort(projectId)
 
       // Ensure files are synced to disk and working directory is verified
-      const { root } = await syncProject(projectId, userId)
+      const { root, source } = await syncProject(projectId, userId)
 
       // Verify package.json location
       const hasPackageJson = fsSync.existsSync(path.join(root, "package.json"))
-      console.log(`[Terminal] Spawn cwd: ${root} (package.json present: ${hasPackageJson}, allocated port: ${allocatedPort})`)
+      console.log(`[Terminal] Spawn cwd: ${root} (package.json present: ${hasPackageJson}, allocated port: ${allocatedPort}, sync source: ${source})`)
 
       const ptyProcess = spawnPty(
         SHELL,
@@ -240,6 +280,9 @@ io.on("connection", (socket) => {
 
       // Send a helpful welcome banner informing the developer of the workspace state
       send(socket, `\r\n\x1b[32m✔ NexCode Workspace Connected\x1b[0m (CWD: ${root})\r\n`)
+      if (source === "disk_fallback") {
+        send(socket, `\x1b[90mℹ Workspace loaded from container disk.\x1b[0m\r\n`)
+      }
       if (!hasPackageJson) {
         send(socket, `\x1b[33mℹ Note: package.json not detected yet. Prompt the AI Agent or create files in Explorer.\x1b[0m\r\n\r\n`)
       } else {
@@ -248,7 +291,52 @@ io.on("connection", (socket) => {
 
     } catch (error) {
       console.error("[Terminal Init Error]:", error.message)
-      send(socket, `\r\n\x1b[31m[Terminal Error] ${error.message}\x1b[0m\r\n`)
+      send(socket, `\r\n\x1b[33m[Terminal Warning] ${error.message}\x1b[0m\r\n`)
+
+      // Safety net: Always spawn a shell process so the developer is never locked out
+      try {
+        const fallbackCwd = getProjectWorkspace(projectId)
+        await ensureWorkspaceExists(projectId)
+        const fallbackPort = getProjectPort(projectId) || await allocateProjectPort(projectId)
+        const ptyProcess = spawnPty(SHELL, [], {
+          name: "xterm-256color",
+          cols,
+          rows,
+          cwd: fallbackCwd,
+          env: {
+            ...process.env,
+            FORCE_COLOR: "1",
+            TERM: "xterm-256color",
+            PORT: String(fallbackPort),
+            VITE_PORT: String(fallbackPort),
+            HOST: "0.0.0.0",
+            BROWSER: "none",
+            NPM_CONFIG_COLOR: "always"
+          }
+        })
+        ptyProcess.onData((data) => send(socket, data))
+        ptyProcess.onExit(({ exitCode }) => {
+          send(socket, `\r\n\x1b[90m[shell exited with code: ${exitCode}]\x1b[0m\r\n`)
+          sessions.delete(socket.id)
+        })
+        sessions.set(socket.id, {
+          projectId,
+          userId,
+          cwd: fallbackCwd,
+          port: fallbackPort,
+          ptyProcess
+        })
+        socket.emit("terminal:ready", {
+          cols,
+          rows,
+          cwd: fallbackCwd,
+          port: fallbackPort,
+          packageJsonExists: fsSync.existsSync(path.join(fallbackCwd, "package.json"))
+        })
+        send(socket, `\x1b[32m✔ Connected in workspace directory\x1b[0m\r\n\r\n`)
+      } catch (fatalSpawnErr) {
+        send(socket, `\r\n\x1b[31m[Terminal Fatal] Could not spawn shell: ${fatalSpawnErr.message}\x1b[0m\r\n`)
+      }
     }
   })
 
@@ -315,11 +403,12 @@ app.post("/workspace/:projectId/sync", async (req, res) => {
       return res.status(401).json({ success: false, message: "User ID is required" })
     }
 
-    const { root } = await syncProject(projectId, userId)
+    const { root, source } = await syncProject(projectId, userId)
     return res.json({
       success: true,
       message: "Workspace successfully synchronized to disk",
       root,
+      source,
       packageJsonExists: fsSync.existsSync(path.join(root, "package.json"))
     })
   } catch (err) {

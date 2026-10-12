@@ -219,6 +219,10 @@ export const syncTreeToDisk = async (projectId, tree = []) => {
   // 2. Write all files
   for (const [fileRelPath, content] of fileMap.entries()) {
     const targetFile = resolveSafePath(root, fileRelPath)
+    // If package-lock.json already exists on disk, preserve the real on-disk generated lockfile
+    if (fileRelPath === "package-lock.json" && fsSync.existsSync(targetFile)) {
+      continue
+    }
     await fs.mkdir(path.dirname(targetFile), { recursive: true, mode: 0o755 })
     await fs.writeFile(targetFile, content, "utf8")
   }
@@ -313,8 +317,20 @@ export const syncDiskToTree = async (projectId, userId, FileModel) => {
       })
 
       if (!existing) {
-        // Read content (or preview) and save in DB
-        const content = await fs.readFile(lockPath, "utf8")
+        // Read lightweight preview (max 8KB) to prevent huge MongoDB documents and HTTP serialization latency
+        const stat = await fs.stat(lockPath)
+        const maxContentBytes = 8192
+        let content = ""
+        if (stat.size <= maxContentBytes) {
+          content = await fs.readFile(lockPath, "utf8")
+        } else {
+          const handle = await fs.open(lockPath, "r")
+          const buffer = Buffer.alloc(maxContentBytes)
+          await handle.read(buffer, 0, maxContentBytes, 0)
+          await handle.close()
+          content = buffer.toString("utf8") + `\n// ... [package-lock.json ${stat.size} bytes on workspace disk - truncated for database performance]`
+        }
+
         // Find project root folder in DB if any
         const rootFolder = await FileModel.findOne({
           projectId,
@@ -331,10 +347,10 @@ export const syncDiskToTree = async (projectId, userId, FileModel) => {
           language: "json",
           content,
           extension: "json",
-          size: content.length,
+          size: stat.size,
           parentId: rootFolder ? rootFolder._id : null
         })
-        console.log(`[Reverse Sync] Registered package-lock.json in DB for project ${projectId}`)
+        console.log(`[Reverse Sync] Registered package-lock.json in DB for project ${projectId} (${stat.size} bytes on disk)`)
       }
     }
   } catch (err) {

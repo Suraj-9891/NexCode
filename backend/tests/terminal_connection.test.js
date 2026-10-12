@@ -180,3 +180,57 @@ test("Frontend: Client Connection URL Resolution & Public Port Stripping", async
     "Should seamlessly fallback to VITE_SERVER_URL if terminal URL is omitted"
   )
 })
+
+test("Terminal Service: Offline File Service Tolerance ('fetch failed' Resilience)", async (t) => {
+  const testPort = 8023
+  const testProjectId = `proj_offline_${Date.now()}`
+  const terminalDir = path.resolve(__dirname, "../services/terminal")
+  const scriptPath = path.join(terminalDir, "index.js")
+  
+  // Pre-create disk workspace with a package.json
+  const { ensureWorkspaceExists, writeFileToDisk } = await import("../shared/workspace/workspaceManager.js")
+  await ensureWorkspaceExists(testProjectId)
+  await writeFileToDisk(testProjectId, "package.json", JSON.stringify({ name: "offline-test", version: "1.0.0" }))
+
+  // Boot terminal service with an unreachable File Service URL (simulating cold boot / container wake / fetch failed)
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: terminalDir,
+    env: {
+      ...process.env,
+      PORT: String(testPort),
+      TERMINAL_PORT: String(testPort),
+      FILE_SERVICE_URL: "http://127.0.0.1:9999", // Dead port that triggers 'fetch failed'
+      MONGODB_URI: "mongodb://127.0.0.1:27018/test_offline"
+    },
+    stdio: "pipe"
+  })
+
+  try {
+    let healthy = false
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 400))
+      healthy = await isServiceHealthy(testPort, "/health")
+      if (healthy) break
+    }
+    assert.ok(healthy, "Terminal Service must start and respond to /health")
+
+    // Call /workspace/:projectId/sync endpoint
+    const res = await fetch(`http://127.0.0.1:${testPort}/workspace/${testProjectId}/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: "user_test_123" })
+    })
+
+    assert.equal(res.status, 200, "Should respond with 200 OK despite dead File Service")
+    const body = await res.json()
+    assert.equal(body.success, true, "Sync should succeed via disk fallback")
+    assert.equal(body.source, "disk_fallback", "Source must identify as disk_fallback")
+    assert.ok(body.root.includes(testProjectId), "Resolved root must match project directory")
+    assert.equal(body.packageJsonExists, true, "package.json must be detected on disk")
+
+  } finally {
+    child.kill("SIGTERM")
+    await new Promise(r => setTimeout(r, 500))
+  }
+})
+
