@@ -7,8 +7,10 @@ import { useSelector } from 'react-redux';
 
 function BottomPanel({ projectId, onClose }) {
   const { currentProject } = useSelector((state) => state.project);
-  projectId = currentProject?._id;
-  const userId = currentProject?.owner;
+  const { userData } = useSelector((state) => state.user);
+
+  const resolvedProjectId = projectId || currentProject?._id;
+  const resolvedUserId = currentProject?.owner || userData?._id || userData?.uid;
 
   return (
     <motion.div
@@ -38,7 +40,13 @@ function BottomPanel({ projectId, onClose }) {
 
       {/* Terminal Display */}
       <div className="min-h-0 flex-1">
-        <Terminal projectId={projectId} userId={userId} />
+        {resolvedProjectId && resolvedUserId ? (
+          <Terminal projectId={resolvedProjectId} userId={resolvedUserId} />
+        ) : (
+          <div className="flex h-full items-center justify-center text-xs text-zinc-500 font-mono">
+            Initializing terminal workspace...
+          </div>
+        )}
       </div>
     </motion.div>
   );

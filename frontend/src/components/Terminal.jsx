@@ -84,11 +84,10 @@ function Terminal({ projectId, userId }) {
 
     const socket = io(terminal_url, {
       transports: ["polling", "websocket"],
-      withCredentials: true,
-      reconnectionAttempts: 25,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 4000,
-      timeout: 20000,
+      reconnectionAttempts: 30,
+      reconnectionDelay: 2500,
+      reconnectionDelayMax: 8000,
+      timeout: 25000,
     });
 
     let hasShownConnectingNotice = false;
@@ -137,7 +136,7 @@ function Terminal({ projectId, userId }) {
       if (!hasShownConnectingNotice) {
         hasShownConnectingNotice = true;
         terminal.write(
-          `\r\n\x1b[33m[Notice] Connecting to Terminal service via Gateway (${terminal_url})...\x1b[0m\r\n`
+          `\r\n\x1b[33m[Notice] Connecting to Terminal service (waking up cloud container if idle)...\x1b[0m\r\n`
         );
       }
     });

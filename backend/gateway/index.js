@@ -169,19 +169,45 @@ const socketProxy = httpProxy.createProxyServer({
 socketProxy.on("error", (err, req, res) => {
     console.error("[Terminal Socket Proxy Error]:", err.message || err.code)
     if (res && res.writeHead && !res.headersSent) {
-        res.writeHead(503, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ message: "Terminal service unavailable" }))
-    } else if (res && typeof res.destroy === "function") {
-        res.destroy()
+        const origin = (req && req.headers && req.headers.origin) ? req.headers.origin : "*"
+        res.writeHead(503, { 
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id, x-session-id"
+        })
+        res.end(JSON.stringify({ 
+            message: "Terminal service initializing or waking up",
+            retryAfter: 3
+        }))
+    } else if (res && typeof res.end === "function" && !res.headersSent) {
+        res.end()
     }
+})
+
+// Handle preflight OPTIONS explicitly for /socket.io
+app.options("/socket.io*", (req, res) => {
+    const origin = req.headers.origin || "*"
+    res.setHeader("Access-Control-Allow-Origin", origin)
+    res.setHeader("Access-Control-Allow-Credentials", "true")
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-user-id, x-session-id")
+    return res.status(204).end()
 })
 
 app.use("/socket.io", async (req, res) => {
     req.url = req.originalUrl
     const terminalPort = getTerminalPort()
+    
+    // Add CORS headers to response preemptively
+    const origin = req.headers.origin || "*"
+    res.setHeader("Access-Control-Allow-Origin", origin)
+    res.setHeader("Access-Control-Allow-Credentials", "true")
+
     const isHealthy = await isServiceHealthy(terminalPort, "/health")
     if (!isHealthy) {
-        await ensureServiceHealthy("Terminal Service")
+        ensureServiceHealthy("Terminal Service").catch(() => {})
     }
     socketProxy.web(req, res, {
         target: getTerminalTarget()
