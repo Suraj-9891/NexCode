@@ -8,7 +8,7 @@ export const connectDb = async () => {
     }
 
     try {
-        await mongoose.connect(uri)
+        await mongoose.connect(uri, { serverSelectionTimeoutMS: 3000 })
         console.log("[Terminal DB] Connected successfully to MongoDB.")
     } catch (error) {
         console.error("[Terminal DB Error]:", error?.message || error)

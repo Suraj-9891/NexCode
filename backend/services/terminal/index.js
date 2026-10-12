@@ -72,7 +72,10 @@ function spawnPty(shell, args, options) {
   }
 }
 
-const port = Number(process.env.PORT || process.env.TERMINAL_PORT || 8009)
+const defaultTerminalPort = 8009
+const initialPort = process.env.PORT || process.env.TERMINAL_PORT
+dotenv.config()
+const port = Number(initialPort || process.env.PORT || process.env.TERMINAL_PORT || defaultTerminalPort)
 const app = express()
 app.use(express.json())
 

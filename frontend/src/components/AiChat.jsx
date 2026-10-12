@@ -184,6 +184,13 @@ function AiChat({ projectId, history = [], reloadTree }) {
         }
       } finally {
         reader.releaseLock();
+        // Auto-trigger background dev server launch so live preview starts immediately
+        try {
+          fetch(`${import.meta.env.VITE_SERVER_URL || "http://localhost:8000"}/api/preview/${projectId}/start`, {
+            method: "POST",
+            credentials: "include"
+          }).catch(() => {});
+        } catch {}
       }
     } catch (error) {
       console.error("AI chat error:", error);

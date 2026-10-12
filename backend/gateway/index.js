@@ -10,6 +10,12 @@ import { getCurrentUser } from "./controllers/user.controller.js"
 import { proxyWithHeader } from "./utils/proxyWithHeader.js"
 import { autoStartServices, ensureServiceHealthy, getTerminalPort, isServiceHealthy } from "./utils/serviceManager.js"
 import { getProjectDevServerStatus, getProjectPort } from "../shared/workspace/portManager.js"
+import { 
+    startProjectDevServer, 
+    stopProjectDevServer, 
+    getDevServerLogs, 
+    getDevServerState 
+} from "../shared/workspace/devServerManager.js"
 import http from "http"
 import httpProxy from "http-proxy"
 
@@ -17,7 +23,11 @@ const port = process.env.PORT || 8000
 const app = express()
 
 const getTerminalTarget = () => {
-    return process.env.TERMINAL_SERVICE || `http://127.0.0.1:${getTerminalPort()}`
+    const raw = process.env.TERMINAL_SERVICE
+    if (raw && !raw.includes("onrender.com") && !raw.includes("vercel.app") && (raw.startsWith("http://127.0.0.1") || raw.startsWith("http://localhost"))) {
+        return raw
+    }
+    return `http://127.0.0.1:${getTerminalPort()}`
 }
 
 // Trust reverse proxy for HTTPS cookie handling on Render
@@ -93,16 +103,46 @@ app.get("/", (req, res) => {
     res.json({ message: "hello from NexCode gateway", status: "online" })
 })
 
-// Preview Status Endpoint
+// Preview Status & Dev Server Management Endpoints
 app.get("/api/preview/:projectId/status", async (req, res) => {
     try {
         const { projectId } = req.params
-        const status = await getProjectDevServerStatus(projectId)
+        const status = await getDevServerState(projectId)
         return res.json({
             success: true,
             projectId,
             ...status
         })
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message })
+    }
+})
+
+app.post("/api/preview/:projectId/start", async (req, res) => {
+    try {
+        const { projectId } = req.params
+        const result = await startProjectDevServer(projectId)
+        return res.json(result)
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message })
+    }
+})
+
+app.post("/api/preview/:projectId/stop", async (req, res) => {
+    try {
+        const { projectId } = req.params
+        const result = await stopProjectDevServer(projectId)
+        return res.json(result)
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message })
+    }
+})
+
+app.get("/api/preview/:projectId/logs", (req, res) => {
+    try {
+        const { projectId } = req.params
+        const logs = getDevServerLogs(projectId)
+        return res.json({ success: true, logs })
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message })
     }
@@ -266,15 +306,22 @@ server.on("upgrade", async (req, socket, head) => {
 
     // 1. Terminal Socket.IO
     if (req.url.startsWith("/socket.io")) {
+        if (socket.destroyed || !socket.writable) return
         const terminalPort = getTerminalPort()
-        const isHealthy = await isServiceHealthy(terminalPort, "/health")
-        if (!isHealthy) {
-            console.log("[Gateway WebSocket Upgrade] Terminal Service down, reviving...")
-            await ensureServiceHealthy("Terminal Service")
+        isServiceHealthy(terminalPort, "/health").then((isHealthy) => {
+            if (!isHealthy) {
+                console.log("[Gateway WebSocket Upgrade] Terminal Service down, reviving...")
+                ensureServiceHealthy("Terminal Service").catch(() => {})
+            }
+        }).catch(() => {})
+
+        try {
+            socketProxy.ws(req, socket, head, {
+                target: getTerminalTarget()
+            })
+        } catch (wsErr) {
+            console.warn("[Gateway Terminal WS Proxy Warning]:", wsErr.message)
         }
-        socketProxy.ws(req, socket, head, {
-            target: getTerminalTarget()
-        })
         return
     }
 
