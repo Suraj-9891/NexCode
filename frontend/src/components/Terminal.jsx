@@ -50,22 +50,52 @@ function Terminal({ projectId, userId }) {
     };
     fitTerminal();
 
-    const terminal_url = import.meta.env.VITE_TERMINAL_SERVICE_URL;
+    const resolveTerminalUrl = () => {
+      let url = import.meta.env.VITE_TERMINAL_SERVICE_URL || import.meta.env.VITE_SERVER_URL;
+      if (!url && typeof window !== "undefined") {
+        url = window.location.origin;
+      }
+      if (!url) return "";
+
+      url = url.trim().replace(/\/+$/, "");
+
+      // In cloud production (HTTPS / onrender.com / railway / fly / vercel),
+      // strip internal microservice port suffixes (e.g. :8005 or :8009) that cannot be accessed directly
+      if (url.startsWith("https://") || url.includes("onrender.com")) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.port && parsed.port !== "443" && parsed.port !== "80") {
+            console.warn(`[Terminal] Stripping internal port :${parsed.port} from public URL ${url} - routing via Gateway`);
+            parsed.port = "";
+            url = parsed.origin;
+          }
+        } catch {}
+      }
+
+      return url;
+    };
+
+    const terminal_url = resolveTerminalUrl();
 
     if (!terminal_url) {
-      terminal.write("\r\n\x1b[31mVITE_TERMINAL_SERVICE_URL missing\x1b[0m\r\n");
+      terminal.write("\r\n\x1b[31m[Error] Terminal connection URL not configured (VITE_SERVER_URL or VITE_TERMINAL_SERVICE_URL missing)\x1b[0m\r\n");
       return () => terminal.dispose();
     }
 
     const socket = io(terminal_url, {
-      transports: ["polling", "websocket"],
+      transports: ["websocket", "polling"],
       withCredentials: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 3000,
+      reconnectionAttempts: 15,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 5000,
+      timeout: 10000,
     });
+
+    let hasShownConnectingNotice = false;
 
     socket.on("connect", () => {
       setConnected(true);
+      hasShownConnectingNotice = false;
       fitTerminal();
       socket.emit("terminal:init", { projectId, userId, rows: terminal.rows, cols: terminal.cols });
     });
@@ -102,19 +132,27 @@ function Terminal({ projectId, userId }) {
 
     containerRef.current.addEventListener("click", focusTerminal);
 
-    let hasShownOfflineNotice = false;
-    socket.on("connect_error", () => {
+    socket.on("connect_error", (err) => {
       setConnected(false);
-      if (!hasShownOfflineNotice) {
-        hasShownOfflineNotice = true;
+      if (!hasShownConnectingNotice) {
+        hasShownConnectingNotice = true;
         terminal.write(
-          `\r\n\x1b[33m[Notice] Terminal service is offline (port 8005). Run: npm run dev in backend to connect.\x1b[0m\r\n`
+          `\r\n\x1b[33m[Notice] Connecting to Terminal service via Gateway (${terminal_url})...\x1b[0m\r\n`
         );
       }
     });
 
-    socket.on("disconnect", () => {
+    socket.io.on("reconnect_failed", () => {
+      terminal.write(
+        `\r\n\x1b[31m[Error] Terminal service is currently unreachable. Please check backend status.\x1b[0m\r\n`
+      );
+    });
+
+    socket.on("disconnect", (reason) => {
       setConnected(false);
+      if (reason === "io server disconnect") {
+        socket.connect();
+      }
     });
 
     return () => {

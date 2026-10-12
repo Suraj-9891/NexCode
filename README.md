@@ -136,11 +136,22 @@ npm run dev
 
 ### Running Automated Verification Tests
 
-To verify workspace isolation, tree normalization, physical file synchronization, package installation, and preview routing:
+To verify workspace isolation, tree normalization, physical file synchronization, package installation, terminal service auto-boot, supervisor auto-restart, and preview routing:
 ```bash
 cd backend
 npm test
 ```
+
+### Terminal Service & WebSocket Architecture
+
+- **Automatic Service Boot & Supervision**: When the Gateway starts up, the process supervisor launches Terminal Service (`backend/services/terminal/index.js`) along with all microservices. If any service exits or encounters an unexpected error, the supervisor automatically restarts it with exponential backoff and a 25s watchdog loop.
+- **On-Demand Revival**: Whenever a client connects to the web terminal via `/socket.io`, the Gateway verifies health and revives Terminal Service on-demand if it was stopped.
+- **Single Public Port on Render**: Render only exposes the Gateway's public port (`10000` / `8000`). Internal microservices bind to `127.0.0.1`. The Gateway transparently proxies HTTP and WebSocket traffic (`/socket.io`) directly to Terminal Service.
+- **Diagnostic Endpoint**: Check live terminal service health at any time:
+  ```http
+  GET /api/terminal/health
+  ```
+  Returns: `{ "status": "ok", "service": "terminal", "port": 8009, "target": "http://127.0.0.1:8009" }`
 
 ### B. Deploy Frontend to Vercel
 

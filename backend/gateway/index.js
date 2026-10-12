@@ -8,13 +8,17 @@ import proxy from "express-http-proxy"
 import { protect } from "./middleware/protect.js"
 import { getCurrentUser } from "./controllers/user.controller.js"
 import { proxyWithHeader } from "./utils/proxyWithHeader.js"
-import { autoStartServices } from "./utils/serviceManager.js"
+import { autoStartServices, ensureServiceHealthy, getTerminalPort, isServiceHealthy } from "./utils/serviceManager.js"
 import { getProjectDevServerStatus, getProjectPort } from "../shared/workspace/portManager.js"
 import http from "http"
 import httpProxy from "http-proxy"
 
 const port = process.env.PORT || 8000
 const app = express()
+
+const getTerminalTarget = () => {
+    return process.env.TERMINAL_SERVICE || `http://127.0.0.1:${getTerminalPort()}`
+}
 
 // Trust reverse proxy for HTTPS cookie handling on Render
 app.set("trust proxy", 1)
@@ -63,6 +67,28 @@ app.get("/health", (req, res) => {
     })
 })
 
+// Dedicated Terminal Health & Diagnostic check (supports frontend connection check & supervisor probe)
+app.get("/api/terminal/health", async (req, res) => {
+    try {
+        const terminalPort = getTerminalPort()
+        let isHealthy = await isServiceHealthy(terminalPort, "/health")
+        if (!isHealthy) {
+            // Attempt on-demand revival
+            await ensureServiceHealthy("Terminal Service")
+            isHealthy = await isServiceHealthy(terminalPort, "/health")
+        }
+        res.status(isHealthy ? 200 : 503).json({
+            status: isHealthy ? "ok" : "offline",
+            service: "terminal",
+            port: terminalPort,
+            target: getTerminalTarget(),
+            timestamp: new Date().toISOString()
+        })
+    } catch (err) {
+        res.status(503).json({ status: "error", message: err.message })
+    }
+})
+
 app.get("/", (req, res) => {
     res.json({ message: "hello from NexCode gateway", status: "online" })
 })
@@ -87,7 +113,7 @@ app.use("/api/auth", proxy(process.env.AUTH_SERVICE || "http://127.0.0.1:8001"))
 app.use("/api/project", protect, proxyWithHeader(process.env.PROJECT_SERVICE || "http://127.0.0.1:8002"))
 app.use("/api/file", protect, proxyWithHeader(process.env.FILE_SERVICE || "http://127.0.0.1:8008"))
 app.use("/api/ai", protect, proxyWithHeader(process.env.AI_SERVICE || "http://127.0.0.1:8007"))
-app.use("/api/terminal", protect, proxy(process.env.TERMINAL_SERVICE || "http://127.0.0.1:8009"))
+app.use("/api/terminal", protect, proxy(() => getTerminalTarget()))
 app.use("/api/payment", protect, proxyWithHeader(process.env.PAYMENT_SERVICE || "http://127.0.0.1:8006"))
 app.get("/api/me", protect, getCurrentUser)
 
@@ -95,8 +121,9 @@ const server = http.createServer(app)
 
 // WebSocket Proxy for Terminal Service
 const socketProxy = httpProxy.createProxyServer({
-    target: process.env.TERMINAL_SERVICE || "http://127.0.0.1:8009",
-    ws: true
+    target: getTerminalTarget(),
+    ws: true,
+    changeOrigin: true
 })
 
 socketProxy.on("error", (err, req, res) => {
@@ -104,13 +131,20 @@ socketProxy.on("error", (err, req, res) => {
     if (res && res.writeHead && !res.headersSent) {
         res.writeHead(503, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ message: "Terminal service unavailable" }))
+    } else if (res && typeof res.destroy === "function") {
+        res.destroy()
     }
 })
 
-app.use("/socket.io", (req, res) => {
+app.use("/socket.io", async (req, res) => {
     req.url = req.originalUrl
+    const terminalPort = getTerminalPort()
+    const isHealthy = await isServiceHealthy(terminalPort, "/health")
+    if (!isHealthy) {
+        await ensureServiceHealthy("Terminal Service")
+    }
     socketProxy.web(req, res, {
-        target: process.env.TERMINAL_SERVICE || "http://127.0.0.1:8009"
+        target: getTerminalTarget()
     })
 })
 
@@ -225,11 +259,21 @@ app.use(async (req, res, next) => {
 })
 
 // WebSocket Upgrade Handler for Terminal and Vite HMR
-server.on("upgrade", (req, socket, head) => {
+server.on("upgrade", async (req, socket, head) => {
+    socket.on("error", (err) => {
+        console.warn("[Client WS Socket Warning]:", err.message)
+    })
+
     // 1. Terminal Socket.IO
     if (req.url.startsWith("/socket.io")) {
+        const terminalPort = getTerminalPort()
+        const isHealthy = await isServiceHealthy(terminalPort, "/health")
+        if (!isHealthy) {
+            console.log("[Gateway WebSocket Upgrade] Terminal Service down, reviving...")
+            await ensureServiceHealthy("Terminal Service")
+        }
         socketProxy.ws(req, socket, head, {
-            target: process.env.TERMINAL_SERVICE || "http://127.0.0.1:8009"
+            target: getTerminalTarget()
         })
         return
     }

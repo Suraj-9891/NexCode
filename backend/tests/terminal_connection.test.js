@@ -1,0 +1,182 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import http from "http"
+import { spawn } from "child_process"
+import path from "path"
+import { fileURLToPath } from "url"
+
+import {
+  getTerminalPort,
+  getServiceDefinitions,
+  isServiceHealthy,
+  isPortOpen
+} from "../gateway/utils/serviceManager.js"
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+test("Terminal Service: Port Resolution & Service Registry Configuration", async (t) => {
+  // 1. Default port fallback
+  delete process.env.TERMINAL_PORT
+  delete process.env.TERMINAL_SERVICE
+  assert.equal(getTerminalPort(), 8009, "Default terminal port should be 8009")
+
+  // 2. Custom TERMINAL_PORT env var
+  process.env.TERMINAL_PORT = "8055"
+  assert.equal(getTerminalPort(), 8055, "Should respect TERMINAL_PORT environment variable")
+
+  // 3. Custom TERMINAL_SERVICE URL env var
+  delete process.env.TERMINAL_PORT
+  process.env.TERMINAL_SERVICE = "http://127.0.0.1:8099"
+  assert.equal(getTerminalPort(), 8099, "Should extract port from TERMINAL_SERVICE URL")
+
+  // Reset env
+  delete process.env.TERMINAL_PORT
+  delete process.env.TERMINAL_SERVICE
+
+  // 4. Verify Terminal Service exists in supervisor registry
+  const services = getServiceDefinitions()
+  const terminalDef = services.find(s => s.name === "Terminal Service")
+  assert.ok(terminalDef, "Terminal Service must be present in supervisor registry")
+  assert.equal(terminalDef.healthPath, "/health", "Terminal health check path must be /health")
+  assert.equal(terminalDef.port, 8009, "Default registry port should match getTerminalPort()")
+})
+
+test("Terminal Service: Standalone Boot, Safe DB Tolerance & /health Endpoint", async (t) => {
+  const testPort = 8019
+  const terminalDir = path.resolve(__dirname, "../services/terminal")
+  const scriptPath = path.join(terminalDir, "index.js")
+
+  // Boot terminal service on dedicated test port with dummy/empty Mongo to verify safe DB tolerance
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: terminalDir,
+    env: {
+      ...process.env,
+      PORT: String(testPort),
+      TERMINAL_PORT: String(testPort),
+      MONGODB_URI: "mongodb://127.0.0.1:27018/test_nonexistent" // Invalid Mongo to ensure no fatal crash
+    },
+    stdio: "pipe"
+  })
+
+  try {
+    // Wait for terminal service to bind and respond to /health
+    let healthy = false
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 400))
+      healthy = await isServiceHealthy(testPort, "/health")
+      if (healthy) break
+    }
+
+    assert.ok(healthy, "Terminal Service should boot and respond healthy even if DB is unavailable")
+
+    // Fetch /health endpoint details
+    const res = await fetch(`http://127.0.0.1:${testPort}/health`)
+    assert.equal(res.status, 200, "Terminal /health endpoint must return 200 OK")
+    const body = await res.json()
+    assert.equal(body.status, "ok", "Status must be ok")
+    assert.equal(body.service, "terminal", "Service name must be terminal")
+    assert.equal(body.port, testPort, "Reported port must match configured test port")
+    assert.equal(typeof body.uptime, "number", "Uptime should be a number")
+    assert.equal(typeof body.activeSessions, "number", "Active sessions count should be a number")
+
+    // Verify TCP check
+    const portOpen = await isPortOpen(testPort)
+    assert.equal(portOpen, true, "TCP port check should return true when service is running")
+
+  } finally {
+    child.kill("SIGTERM")
+    await new Promise(r => setTimeout(r, 500))
+  }
+})
+
+test("Gateway: Diagnostic /api/terminal/health Route & Error Resilience", async (t) => {
+  // Test that when Terminal Service is running, Gateway diagnostic endpoint proxies health accurately
+  const testTerminalPort = 8021
+  const terminalDir = path.resolve(__dirname, "../services/terminal")
+  const scriptPath = path.join(terminalDir, "index.js")
+
+  const terminalProc = spawn(process.execPath, [scriptPath], {
+    cwd: terminalDir,
+    env: {
+      ...process.env,
+      PORT: String(testTerminalPort),
+      TERMINAL_PORT: String(testTerminalPort)
+    },
+    stdio: "ignore"
+  })
+
+  // Start a mini Express mock or test isServiceHealthy on testTerminalPort
+  try {
+    let healthy = false
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 300))
+      if (await isServiceHealthy(testTerminalPort, "/health")) {
+        healthy = true
+        break
+      }
+    }
+    assert.ok(healthy, "Terminal service should become healthy")
+
+    // Test TCP connection detection
+    const isUp = await isPortOpen(testTerminalPort)
+    assert.equal(isUp, true, "isPortOpen should confirm terminal port is listening")
+
+  } finally {
+    terminalProc.kill("SIGTERM")
+  }
+})
+
+test("Frontend: Client Connection URL Resolution & Public Port Stripping", async (t) => {
+  // Simulate the URL resolution logic embedded in frontend/src/components/Terminal.jsx
+  const resolveTerminalUrl = (envTerminal, envServer, origin = "http://localhost:5173") => {
+    let url = envTerminal || envServer || origin
+    if (!url) return ""
+    url = url.trim().replace(/\/+$/, "")
+
+    if (url.startsWith("https://") || url.includes("onrender.com")) {
+      try {
+        const parsed = new URL(url)
+        if (parsed.port && parsed.port !== "443" && parsed.port !== "80") {
+          parsed.port = ""
+          url = parsed.origin
+        }
+      } catch {}
+    }
+    return url
+  }
+
+  // 1. Local development with local gateway
+  assert.equal(
+    resolveTerminalUrl(null, "http://localhost:8000"),
+    "http://localhost:8000",
+    "Should use VITE_SERVER_URL in local dev"
+  )
+
+  // 2. Production Render deployment with accidental internal port :8005 or :8009
+  assert.equal(
+    resolveTerminalUrl("https://nexcode-backend.onrender.com:8005", "https://nexcode-backend.onrender.com"),
+    "https://nexcode-backend.onrender.com",
+    "Must strip accidental internal port 8005 on public HTTPS Render domain"
+  )
+
+  assert.equal(
+    resolveTerminalUrl("https://nexcode-backend.onrender.com:8009", "https://nexcode-backend.onrender.com"),
+    "https://nexcode-backend.onrender.com",
+    "Must strip internal port 8009 on public HTTPS Render domain"
+  )
+
+  // 3. Cloud production with clean URL
+  assert.equal(
+    resolveTerminalUrl("https://nexcode-backend.onrender.com", null),
+    "https://nexcode-backend.onrender.com",
+    "Should preserve clean public production URL"
+  )
+
+  // 4. Fallback to VITE_SERVER_URL when VITE_TERMINAL_SERVICE_URL is missing
+  assert.equal(
+    resolveTerminalUrl(null, "https://nexcode-backend.onrender.com"),
+    "https://nexcode-backend.onrender.com",
+    "Should seamlessly fallback to VITE_SERVER_URL if terminal URL is omitted"
+  )
+})

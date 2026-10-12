@@ -72,7 +72,7 @@ function spawnPty(shell, args, options) {
   }
 }
 
-const port = process.env.PORT || 8009
+const port = Number(process.env.PORT || process.env.TERMINAL_PORT || 8009)
 const app = express()
 app.use(express.json())
 
@@ -342,7 +342,10 @@ app.get("/preview/:projectId/status", async (req, res) => {
 app.get("/health", (req, res) => {
   return res.json({
     success: true,
+    status: "ok",
     service: "terminal",
+    port,
+    uptime: Math.round(process.uptime()),
     activeSessions: sessions.size
   })
 })
