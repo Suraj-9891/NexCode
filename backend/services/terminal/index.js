@@ -1,18 +1,32 @@
 import express from "express"
 import dotenv from "dotenv"
+dotenv.config()
 import { connectDb } from "./config/db.js"
 import http from "http"
 import { Server } from "socket.io"
 import os from "os"
 import path from "path"
-import fs from "fs/promises"
+import fsSync from "fs"
 import { spawn as cpSpawn } from "child_process"
+import { 
+  getProjectWorkspace, 
+  syncTreeToDisk, 
+  resolveWorkingDir, 
+  healWorkspaceLayout 
+} from "../../shared/workspace/workspaceManager.js"
+import { 
+  allocateProjectPort, 
+  getProjectPort, 
+  getProjectDevServerStatus, 
+  releaseProjectPort 
+} from "../../shared/workspace/portManager.js"
+
 let pty = null
 try {
   const ptyImport = await import("node-pty")
   pty = ptyImport.default || ptyImport
 } catch (e) {
-  console.log("node-pty native module unavailable, using child_process fallback")
+  console.log("[Terminal] node-pty native module unavailable, using child_process fallback")
 }
 
 function spawnPty(shell, args, options) {
@@ -20,7 +34,7 @@ function spawnPty(shell, args, options) {
     try {
       return pty.spawn(shell, args, options)
     } catch (err) {
-      console.warn("pty.spawn failed, falling back to child_process:", err.message)
+      console.warn("[Terminal] pty.spawn failed, falling back to child_process:", err.message)
     }
   }
 
@@ -33,10 +47,10 @@ function spawnPty(shell, args, options) {
   let onDataCb = null
   let onExitCb = null
 
-  child.stdout.on("data", (chunk) => {
+  child.stdout?.on("data", (chunk) => {
     if (onDataCb) onDataCb(chunk.toString())
   })
-  child.stderr.on("data", (chunk) => {
+  child.stderr?.on("data", (chunk) => {
     if (onDataCb) onDataCb(chunk.toString())
   })
   child.on("exit", (code) => {
@@ -57,17 +71,13 @@ function spawnPty(shell, args, options) {
     }
   }
 }
-dotenv.config()
+
 const port = process.env.PORT || 8009
 const app = express()
 app.use(express.json())
 
 const fileServiceUrl = process.env.FILE_SERVICE_URL || "http://127.0.0.1:8008"
-
-const WORKSPACE_ROOT = path.join(os.tmpdir(), "vertex-ai")   // c://temp/vertex-ai/1243
-
 const SHELL = process.platform === "win32" ? "powershell.exe" : "bash"
-
 
 const server = http.createServer(app)
 const io = new Server(server, {
@@ -77,51 +87,27 @@ const io = new Server(server, {
   }
 })
 
-
+// Store active terminal sessions by socket.id
 const sessions = new Map()
 
 const send = (socket, data) => {
-  if (!socket.connected) {
-    return;
-  }
+  if (!socket || !socket.connected) return
   socket.emit("terminal:data", String(data || ""))
-}
-
-
-const safeName = (name) => {
-  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
-    throw new Error(`Invalid file/folder name: ${name}`)
-  }
-  return name
-}
-
-const workspace = (projectId) => {
-  return path.join(WORKSPACE_ROOT, String(projectId))
 }
 
 const normaliseCols = (cols) => {
   const value = Number(cols)
-  if (!Number.isFinite(value)) {
-    return 80
-  }
-
+  if (!Number.isFinite(value)) return 80
   return Math.max(20, Math.min(Math.floor(value), 500))
 }
 
 const normaliseRows = (rows) => {
   const value = Number(rows)
-  if (!Number.isFinite(value)) {
-    return 30
-  }
-
+  if (!Number.isFinite(value)) return 30
   return Math.max(5, Math.min(Math.floor(value), 200))
 }
 
-
-const getTree = async (
-  projectId,
-  userId
-) => {
+const getTree = async (projectId, userId) => {
   const url = `${fileServiceUrl}/tree/${projectId}`
 
   const response = await fetch(url, {
@@ -139,80 +125,66 @@ const getTree = async (
   }
 
   if (!response.ok) {
-    throw new Error(data?.message || `File service returned ${response.status}`);
+    throw new Error(data?.message || `File service returned status ${response.status}`)
   }
-
-
 
   return Array.isArray(data) ? data : (Array.isArray(data?.tree) ? data.tree : [])
 }
 
-
-const writeNodes = async (nodes, directory) => {
-  if (!Array.isArray(nodes)) return;
-
-  for (const node of nodes) {
-    const name = safeName(node.name)
-    const target = path.join(directory, name)
-    if (node.type === "folder") {
-      await fs.mkdir(target, { recursive: true })
-      await writeNodes(node.children || [], target)
-      continue;
-    }
-    if (node.type === "file") {
-      await fs.mkdir(path.dirname(target), { recursive: true })
-      await fs.writeFile(target, node.content || "", "utf8")
-    }
-  }
-
-}
-
-
+/**
+ * Synchronizes project files from MongoDB to physical disk,
+ * normalizes directory layout, and resolves the working directory.
+ */
 const syncProject = async (projectId, userId) => {
+  console.log(`[Terminal Sync] Syncing project files for ${projectId}...`)
   const tree = await getTree(projectId, userId)
 
-  const root = workspace(projectId)
-  await fs.mkdir(root, { recursive: true })
+  // Write all tree files cleanly to the physical workspace
+  await syncTreeToDisk(projectId, tree)
 
-  if (tree.length == 1 && tree[0]?.type == "folder") {
-    await writeNodes(tree[0].children || [], root)
-  } else {
-    await writeNodes(tree, root)
-  }
+  // Resolve the canonical working directory containing package.json
+  const cwd = await resolveWorkingDir(projectId)
 
+  console.log(`[Terminal Sync] Workspace ready. Working directory resolved to: ${cwd}`)
   return {
     tree,
-    root
+    root: cwd
   }
 }
 
-
 io.on("connection", (socket) => {
-  console.log("Terminal Connected", socket?.id)
+  console.log("[Terminal] Client Connected:", socket?.id)
 
   socket.on("terminal:init", async ({ projectId, userId, cols = 80, rows = 30 }) => {
     try {
-      console.log("terminal initialized")
-      projectId = String(projectId)
-      userId = String(userId)
+      console.log(`[Terminal] Initializing terminal session for project ${projectId}, user ${userId}`)
+      projectId = String(projectId).trim()
+      userId = String(userId).trim()
 
       if (!projectId || !userId) {
-        throw new Error("Project ID and User ID are required");
+        throw new Error("Project ID and User ID are required to initialize terminal.")
       }
 
       const existingSession = sessions.get(socket.id)
-
       if (existingSession) {
         try {
           existingSession.ptyProcess.kill()
-        } catch (error) { }
+        } catch (error) {}
         sessions.delete(socket.id)
       }
 
       cols = normaliseCols(cols)
       rows = normaliseRows(rows)
 
+      // Allocate dedicated free port for this project dev server
+      const allocatedPort = await allocateProjectPort(projectId)
+
+      // Ensure files are synced to disk and working directory is verified
       const { root } = await syncProject(projectId, userId)
+
+      // Verify package.json location
+      const hasPackageJson = fsSync.existsSync(path.join(root, "package.json"))
+      console.log(`[Terminal] Spawn cwd: ${root} (package.json present: ${hasPackageJson}, allocated port: ${allocatedPort})`)
 
       const ptyProcess = spawnPty(
         SHELL,
@@ -225,19 +197,24 @@ io.on("connection", (socket) => {
           env: {
             ...process.env,
             FORCE_COLOR: "1",
+            TERM: "xterm-256color",
+            PORT: String(allocatedPort),
+            VITE_PORT: String(allocatedPort),
+            HOST: "0.0.0.0",
+            BROWSER: "none",
+            NPM_CONFIG_COLOR: "always"
           }
         }
       )
-
 
       ptyProcess.onData((data) => {
         send(socket, data)
       })
 
       ptyProcess.onExit(({ exitCode }) => {
-        send(socket, `\r\n\x1b[90m[shell exited: ${exitCode}]\x1b[0m\r\n`)
+        send(socket, `\r\n\x1b[90m[shell exited with code: ${exitCode}]\x1b[0m\r\n`)
         const session = sessions.get(socket.id)
-        if (session?.ptyProcess == ptyProcess) {
+        if (session?.ptyProcess === ptyProcess) {
           sessions.delete(socket.id)
         }
       })
@@ -246,58 +223,127 @@ io.on("connection", (socket) => {
         projectId,
         userId,
         cwd: root,
+        port: allocatedPort,
         ptyProcess
       })
 
+      socket.emit("terminal:ready", { 
+        cols, 
+        rows, 
+        cwd: root, 
+        port: allocatedPort,
+        packageJsonExists: hasPackageJson 
+      })
 
-      socket.emit("terminal:ready", { cols, rows })
-
-
+      // Send a helpful welcome banner informing the developer of the workspace state
+      send(socket, `\r\n\x1b[32m✔ NexCode Workspace Connected\x1b[0m (CWD: ${root})\r\n`)
+      if (!hasPackageJson) {
+        send(socket, `\x1b[33mℹ Note: package.json not detected yet. Prompt the AI Agent or create files in Explorer.\x1b[0m\r\n\r\n`)
+      } else {
+        send(socket, `\x1b[36mℹ Ready: Run 'npm install' then 'npm run dev' to preview.\x1b[0m\r\n\r\n`)
+      }
 
     } catch (error) {
-      console.log("terminal:init error", error)
-      send(socket, `\r\n\x1b[31m${error.message}\x1b[0m\r\n`)
+      console.error("[Terminal Init Error]:", error.message)
+      send(socket, `\r\n\x1b[31m[Terminal Error] ${error.message}\x1b[0m\r\n`)
     }
   })
 
   socket.on("terminal:write", (data) => {
     const session = sessions.get(socket.id)
-    if (!session) return;
+    if (!session) return
     session.ptyProcess.write(String(data))
   })
 
   socket.on("terminal:resize", ({ cols, rows }) => {
     const session = sessions.get(socket.id)
-    if (!session) return;
-    cols=Number(cols)
-    rows=Number(rows)
+    if (!session) return
+    cols = Number(cols)
+    rows = Number(rows)
 
-    if(!Number.isFinite(cols) || !Number.isFinite(rows))return;
-    cols=normaliseCols(cols)
-    rows=normaliseRows(rows)
-    session.ptyProcess.resize(cols,rows);
+    if (!Number.isFinite(cols) || !Number.isFinite(rows)) return
+    cols = normaliseCols(cols)
+    rows = normaliseRows(rows)
+    session.ptyProcess.resize(cols, rows)
   })
 
-  socket.on("disconnect",()=>{
-    console.log("terminal disconnected")
+  socket.on("disconnect", () => {
+    console.log("[Terminal] Client Disconnected:", socket?.id)
     const session = sessions.get(socket.id)
-    if (session){
+    if (session) {
       try {
-         session.ptyProcess.kill()
+        session.ptyProcess.kill()
       } catch {}
       sessions.delete(socket.id)
     }
   })
-
-
 })
 
+// Workspace Status & Sync Endpoints
+app.get("/workspace/:projectId/status", async (req, res) => {
+  try {
+    const { projectId } = req.params
+    const workspaceRoot = getProjectWorkspace(projectId)
+    const exists = fsSync.existsSync(workspaceRoot)
+    const cwd = exists ? await resolveWorkingDir(projectId) : workspaceRoot
+    const packageJsonExists = fsSync.existsSync(path.join(cwd, "package.json"))
+    const port = getProjectPort(projectId)
+    const devServer = await getProjectDevServerStatus(projectId)
 
+    return res.json({
+      success: true,
+      projectId,
+      workspaceRoot,
+      cwd,
+      packageJsonExists,
+      port,
+      devServer
+    })
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
 
-app.get("/health",(req,res)=>{
+app.post("/workspace/:projectId/sync", async (req, res) => {
+  try {
+    const { projectId } = req.params
+    const userId = req.headers["x-user-id"] || req.body?.userId
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "User ID is required" })
+    }
+
+    const { root } = await syncProject(projectId, userId)
+    return res.json({
+      success: true,
+      message: "Workspace successfully synchronized to disk",
+      root,
+      packageJsonExists: fsSync.existsSync(path.join(root, "package.json"))
+    })
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+// Preview Status Endpoint
+app.get("/preview/:projectId/status", async (req, res) => {
+  try {
+    const { projectId } = req.params
+    const status = await getProjectDevServerStatus(projectId)
+    return res.json({
+      success: true,
+      projectId,
+      ...status
+    })
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+app.get("/health", (req, res) => {
   return res.json({
-    success:true,
-    service:"terminal"
+    success: true,
+    service: "terminal",
+    activeSessions: sessions.size
   })
 })
 

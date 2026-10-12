@@ -132,6 +132,15 @@ npm run dev
    - `RAZORPAY_KEY_ID`: `rzp_live_...`
    - `RAZORPAY_KEY_SECRET`: `your_razorpay_secret`
    - `FIREBASE_SERVICE_ACCOUNT`: *Paste the complete JSON text of your Firebase `serviceAccountKey.json`*
+   - `WORKSPACE_BASE_DIR`: *(Optional)* Absolute path if attaching a persistent Render Disk (e.g. `/var/data/vertex-ai`). Defaults to `/tmp/vertex-ai`.
+
+### Running Automated Verification Tests
+
+To verify workspace isolation, tree normalization, physical file synchronization, package installation, and preview routing:
+```bash
+cd backend
+npm test
+```
 
 ### B. Deploy Frontend to Vercel
 

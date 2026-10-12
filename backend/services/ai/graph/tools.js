@@ -196,10 +196,10 @@ For a React/Vite project, create ALL required files.
 
 `,
             schema: z.object({
-                name:z.string(),
-                parentId:z.string(),
-                language:z.string().optional(),
-                content:z.string()
+                name: z.string(),
+                parentId: z.string().nullable().optional(),
+                language: z.string().optional(),
+                content: z.string()
             })
         }
     )

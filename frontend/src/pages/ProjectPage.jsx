@@ -161,7 +161,7 @@ function ProjectPage() {
           {/* Central Workspace: Editor or Preview */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
             {showPreview ? (
-              <Preview tree={tree} />
+              <Preview tree={tree} projectId={id} />
             ) : (
               <Editor
                 activeTab={activeTab}
@@ -182,7 +182,7 @@ function ProjectPage() {
                 transition={{ duration: 0.18, ease: "easeOut" }}
                 className="fixed inset-0 z-[100] bg-white dark:bg-[#07070c]"
               >
-                <Preview tree={tree} />
+                <Preview tree={tree} projectId={id} />
                 <button
                   type="button"
                   onClick={() => setIsPreviewFullScreen(false)}

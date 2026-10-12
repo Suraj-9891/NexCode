@@ -1,6 +1,7 @@
 import { AIMessage, HumanMessage } from "@langchain/core/messages"
 import { graph } from "../graph/graph.js"
 import { deductCredits } from "../utils/deductCredits.js"
+import { healWorkspaceLayout } from "../../../shared/workspace/workspaceManager.js"
 
 const buildHistory = (history) => {
     if (!Array.isArray(history)) {
@@ -164,6 +165,13 @@ export const chat = async (req, res) => {
 
                 }
             }
+        }
+
+        // Ensure physical workspace is normalized and ready for terminal execution
+        try {
+            await healWorkspaceLayout(projectId)
+        } catch (e) {
+            console.warn("[AI Controller] Workspace heal warning:", e.message)
         }
 
         if (!disconnected &&

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node gateway/index.js",
+    "test": "node --test tests/*.test.js",
     "build": "npm run install:all",
     "print:env": "node print-render-env.js",
     "install:all": "npm --prefix gateway install && npm --prefix services/auth install && npm --prefix services/project install && npm --prefix services/file install && npm --prefix services/ai install && npm --prefix services/terminal install && npm --prefix services/payment install",
