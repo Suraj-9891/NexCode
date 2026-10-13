@@ -202,16 +202,7 @@ socketProxy.on("error", (err, req, res) => {
     }
 })
 
-// Handle preflight OPTIONS explicitly for /socket.io
-app.options("/socket.io*", (req, res) => {
-    const allowedOrigin = resolveAllowedOrigin(req)
-    res.setHeader("Access-Control-Allow-Origin", allowedOrigin)
-    res.setHeader("Access-Control-Allow-Credentials", "true")
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-user-id, x-session-id")
-    return res.status(204).end()
-})
-
+// Unified /socket.io route handling both HTTP preflight OPTIONS and polling/upgrade proxy
 app.use("/socket.io", async (req, res) => {
     req.url = req.originalUrl
     const terminalPort = getTerminalPort()
@@ -222,6 +213,11 @@ app.use("/socket.io", async (req, res) => {
     res.setHeader("Access-Control-Allow-Credentials", "true")
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-user-id, x-session-id")
+
+    // Handle preflight OPTIONS immediately without requiring child service
+    if (req.method === "OPTIONS") {
+        return res.status(204).end()
+    }
 
     let isHealthy = await isServiceHealthy(terminalPort, "/health")
     if (!isHealthy) {
