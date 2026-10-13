@@ -109,8 +109,8 @@ export const spawnService = (service) => {
         const scriptPath = path.join(cwd, "index.js")
 
         // Allocate lean memory to survive within Render's 512MB RAM free tier limit
-        // 80MB for Terminal Service (pty streams), 64MB for other API microservices
-        const memLimit = service.name === "Terminal Service" ? 80 : 64
+        // 96MB for Terminal Service (pty streams), 64MB for other API microservices
+        const memLimit = service.name === "Terminal Service" ? 96 : 64
         console.log(`[Supervisor] Starting ${service.name} on port ${service.port} (V8 heap cap: ${memLimit}MB)...`)
 
         const childEnv = { 
@@ -235,7 +235,8 @@ export const autoStartServices = async () => {
                     if (!ok) {
                         procInfo.consecutiveFailures = (procInfo.consecutiveFailures || 0) + 1
                         supervisedProcesses.set(svc.name, procInfo)
-                        if (procInfo.consecutiveFailures >= 2) {
+                        // Require 3 consecutive failures (75 seconds) before restarting to avoid killing busy services during npm install
+                        if (procInfo.consecutiveFailures >= 3) {
                             console.warn(`[Supervisor Watchdog] ${svc.name} is unresponsive on port ${svc.port} (failures: ${procInfo.consecutiveFailures}). Reviving...`)
                             await spawnService(svc)
                         }

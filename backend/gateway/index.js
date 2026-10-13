@@ -358,12 +358,21 @@ server.on("upgrade", async (req, socket, head) => {
     if (req.url.startsWith("/socket.io")) {
         if (socket.destroyed || !socket.writable) return
         const terminalPort = getTerminalPort()
-        isServiceHealthy(terminalPort, "/health").then((isHealthy) => {
-            if (!isHealthy) {
-                console.log("[Gateway WebSocket Upgrade] Terminal Service down, reviving...")
-                ensureServiceHealthy("Terminal Service").catch(() => {})
+
+        let isHealthy = await isServiceHealthy(terminalPort, "/health")
+        if (!isHealthy) {
+            console.log("[Gateway WebSocket Upgrade] Terminal Service waking up...")
+            await ensureServiceHealthy("Terminal Service").catch(() => {})
+            isHealthy = await isServiceHealthy(terminalPort, "/health")
+        }
+
+        if (!isHealthy || socket.destroyed || !socket.writable) {
+            if (!socket.destroyed && socket.writable) {
+                socket.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\n")
+                socket.destroy()
             }
-        }).catch(() => {})
+            return
+        }
 
         try {
             socketProxy.ws(req, socket, head, {
@@ -371,6 +380,9 @@ server.on("upgrade", async (req, socket, head) => {
             })
         } catch (wsErr) {
             console.warn("[Gateway Terminal WS Proxy Warning]:", wsErr.message)
+            if (!socket.destroyed) {
+                try { socket.destroy() } catch {}
+            }
         }
         return
     }

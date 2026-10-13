@@ -81,6 +81,17 @@ const port = Number(initialPort || process.env.PORT || process.env.TERMINAL_PORT
 const app = express()
 app.use(express.json())
 
+// Dedicated health endpoint for Gateway and supervisor monitoring
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "ok",
+    service: "terminal",
+    port,
+    uptime: process.uptime(),
+    activeSessions: sessions.size
+  })
+})
+
 const fileServiceUrl = process.env.FILE_SERVICE_URL || "http://127.0.0.1:8008"
 const SHELL = process.platform === "win32" ? "powershell.exe" : "bash"
 

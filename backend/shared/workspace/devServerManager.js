@@ -224,7 +224,7 @@ export const startProjectDevServer = async (projectId) => {
             timeout: 120000,
             env: {
               ...process.env,
-              NODE_OPTIONS: "--max-old-space-size=128",
+              NODE_OPTIONS: "--max-old-space-size=256",
               NPM_CONFIG_PROGRESS: "false",
               NPM_CONFIG_AUDIT: "false",
               NPM_CONFIG_FUND: "false",
