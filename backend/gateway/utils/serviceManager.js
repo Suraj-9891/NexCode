@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const isServiceHealthy = async (port, healthPath = "/") => {
     try {
         const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(), 2000)
+        const timer = setTimeout(() => controller.abort(), 4000)
         const res = await fetch(`http://127.0.0.1:${port}${healthPath}`, {
             signal: controller.signal
         })
@@ -70,83 +70,116 @@ export const getServiceDefinitions = () => {
 }
 
 // State tracking for supervisor
-const supervisedProcesses = new Map() // service.name -> { child, restartCount, lastRestart }
+const supervisedProcesses = new Map() // service.name -> { child, restartCount, lastRestart, consecutiveFailures }
+const spawningPromises = new Map()    // service.name -> Promise (in-flight spawn mutex to prevent duplicate fork bombs)
 let isShuttingDown = false
 let watchdogInterval = null
 
 /**
- * Spawns an individual microservice child process with supervisor monitoring.
+ * Spawns an individual microservice child process with supervisor monitoring and in-flight mutex.
  */
-export const spawnService = async (service) => {
-    if (isShuttingDown) return null
+export const spawnService = (service) => {
+    if (isShuttingDown) return Promise.resolve(null)
 
-    // Check if service is already healthy and responding
-    const healthy = await isServiceHealthy(service.port, service.healthPath)
-    if (healthy) {
-        console.log(`[Supervisor] ${service.name} is already healthy on port ${service.port}`)
-        return null
+    // Deduplication: if this service is already actively spawning, return the existing in-flight promise
+    if (spawningPromises.has(service.name)) {
+        return spawningPromises.get(service.name)
     }
 
-    const cwd = path.resolve(__dirname, service.relPath)
-    const scriptPath = path.join(cwd, "index.js")
-
-    console.log(`[Supervisor] Starting ${service.name} on port ${service.port}...`)
-
-    const childEnv = { 
-        ...process.env, 
-        PORT: String(service.port),
-        TERMINAL_PORT: String(getTerminalPort()),
-        FILE_SERVICE_URL: `http://127.0.0.1:8008`,
-        TERMINAL_SERVICE: `http://127.0.0.1:${getTerminalPort()}`
-    }
-
-    // Allocate reasonable memory (256MB instead of suffocating 64MB)
-    const child = spawn(process.execPath, ["--max-old-space-size=256", scriptPath], {
-        cwd,
-        env: childEnv,
-        stdio: "inherit"
-    })
-
-    const procInfo = supervisedProcesses.get(service.name) || { restartCount: 0 }
-    procInfo.child = child
-    procInfo.lastRestart = Date.now()
-    supervisedProcesses.set(service.name, procInfo)
-
-    child.on("error", (err) => {
-        console.error(`[Supervisor Error] Failed to run ${service.name}:`, err.message)
-    })
-
-    child.on("exit", async (code, signal) => {
-        if (isShuttingDown) return
-        console.warn(`[Supervisor Warning] ${service.name} stopped (code: ${code}, signal: ${signal}).`)
-
-        procInfo.child = null
-        procInfo.restartCount = (procInfo.restartCount || 0) + 1
-
-        // Exponential backoff up to 10s
-        const backoff = Math.min(1000 * Math.pow(1.5, Math.min(procInfo.restartCount, 6)), 10000)
-        console.log(`[Supervisor] Auto-restarting ${service.name} in ${Math.round(backoff)}ms (restart #${procInfo.restartCount})...`)
-
-        setTimeout(async () => {
-            if (!isShuttingDown) {
-                await spawnService(service)
-            }
-        }, backoff)
-    })
-
-    // Wait until service responds to health check (up to 12 seconds)
-    for (let i = 0; i < 24; i++) {
-        await new Promise(r => setTimeout(r, 500))
-        if (await isServiceHealthy(service.port, service.healthPath)) {
-            console.log(`[Supervisor] ✔ ${service.name} is online and ready on port ${service.port}`)
-            // Reset restart count on stable boot
-            procInfo.restartCount = 0
-            return child
+    const spawnTask = (async () => {
+        // Check if service is already healthy and responding
+        const healthy = await isServiceHealthy(service.port, service.healthPath)
+        if (healthy) {
+            console.log(`[Supervisor] ${service.name} is already healthy on port ${service.port}`)
+            return supervisedProcesses.get(service.name)?.child || null
         }
-    }
 
-    console.log(`[Supervisor] ℹ ${service.name} spawned on port ${service.port} (pending health response)`)
-    return child
+        const procInfo = supervisedProcesses.get(service.name) || { restartCount: 0, consecutiveFailures: 0 }
+        
+        // If an existing child process is still lingering/stalled, terminate it cleanly before spawning
+        if (procInfo.child && !procInfo.child.killed) {
+            console.log(`[Supervisor] Terminating lingering instance of ${service.name} before revival...`)
+            try {
+                procInfo.child.kill("SIGTERM")
+            } catch {}
+            await new Promise(r => setTimeout(r, 400))
+        }
+
+        const cwd = path.resolve(__dirname, service.relPath)
+        const scriptPath = path.join(cwd, "index.js")
+
+        // Allocate lean memory to survive within Render's 512MB RAM free tier limit
+        // 80MB for Terminal Service (pty streams), 64MB for other API microservices
+        const memLimit = service.name === "Terminal Service" ? 80 : 64
+        console.log(`[Supervisor] Starting ${service.name} on port ${service.port} (V8 heap cap: ${memLimit}MB)...`)
+
+        const childEnv = { 
+            ...process.env, 
+            PORT: String(service.port),
+            TERMINAL_PORT: String(getTerminalPort()),
+            FILE_SERVICE_URL: `http://127.0.0.1:8008`,
+            TERMINAL_SERVICE: `http://127.0.0.1:${getTerminalPort()}`,
+            NODE_OPTIONS: `--max-old-space-size=${memLimit}`
+        }
+
+        const child = spawn(process.execPath, [`--max-old-space-size=${memLimit}`, scriptPath], {
+            cwd,
+            env: childEnv,
+            stdio: "inherit"
+        })
+
+        procInfo.child = child
+        procInfo.lastRestart = Date.now()
+        procInfo.consecutiveFailures = 0
+        supervisedProcesses.set(service.name, procInfo)
+
+        if (procInfo.stoppedManually || isShuttingDown) {
+            try { child.kill("SIGTERM") } catch {}
+            return null
+        }
+
+        child.on("error", (err) => {
+            console.error(`[Supervisor Error] Failed to run ${service.name}:`, err.message)
+        })
+
+        child.on("exit", async (code, signal) => {
+            if (isShuttingDown || procInfo.stoppedManually) return
+            console.warn(`[Supervisor Warning] ${service.name} stopped (code: ${code}, signal: ${signal}).`)
+
+            procInfo.child = null
+            procInfo.restartCount = (procInfo.restartCount || 0) + 1
+
+            // Exponential backoff up to 10s
+            const backoff = Math.min(1000 * Math.pow(1.5, Math.min(procInfo.restartCount, 6)), 10000)
+            console.log(`[Supervisor] Auto-restarting ${service.name} in ${Math.round(backoff)}ms (restart #${procInfo.restartCount})...`)
+
+            setTimeout(async () => {
+                if (!isShuttingDown && !procInfo.stoppedManually) {
+                    await spawnService(service)
+                }
+            }, backoff)
+        })
+
+        // Wait until service responds to health check (up to 12 seconds)
+        for (let i = 0; i < 24; i++) {
+            await new Promise(r => setTimeout(r, 500))
+            if (procInfo.stoppedManually) return null
+            if (await isServiceHealthy(service.port, service.healthPath)) {
+                console.log(`[Supervisor] ✔ ${service.name} is online and ready on port ${service.port}`)
+                procInfo.restartCount = 0
+                procInfo.consecutiveFailures = 0
+                return child
+            }
+        }
+
+        console.log(`[Supervisor] ℹ ${service.name} spawned on port ${service.port} (pending health response)`)
+        return child
+    })().finally(() => {
+        spawningPromises.delete(service.name)
+    })
+
+    spawningPromises.set(service.name, spawnTask)
+    return spawnTask
 }
 
 /**
@@ -190,7 +223,7 @@ export const autoStartServices = async () => {
         }
     }
 
-    // Start 25-second watchdog
+    // Start 25-second watchdog with failure debounce (requires 2 consecutive failures)
     if (!watchdogInterval) {
         watchdogInterval = setInterval(async () => {
             if (isShuttingDown) return
@@ -198,13 +231,35 @@ export const autoStartServices = async () => {
             for (const svc of currentServices) {
                 try {
                     const ok = await isServiceHealthy(svc.port, svc.healthPath)
+                    const procInfo = supervisedProcesses.get(svc.name) || { consecutiveFailures: 0 }
                     if (!ok) {
-                        console.warn(`[Supervisor Watchdog] ${svc.name} is unresponsive on port ${svc.port}. Reviving...`)
-                        await spawnService(svc)
+                        procInfo.consecutiveFailures = (procInfo.consecutiveFailures || 0) + 1
+                        supervisedProcesses.set(svc.name, procInfo)
+                        if (procInfo.consecutiveFailures >= 2) {
+                            console.warn(`[Supervisor Watchdog] ${svc.name} is unresponsive on port ${svc.port} (failures: ${procInfo.consecutiveFailures}). Reviving...`)
+                            await spawnService(svc)
+                        }
+                    } else {
+                        procInfo.consecutiveFailures = 0
+                        supervisedProcesses.set(svc.name, procInfo)
                     }
                 } catch {}
             }
         }, 25000)
+    }
+}
+
+/**
+ * Manually stops supervision of an individual service.
+ */
+export const stopService = (serviceName) => {
+    const procInfo = supervisedProcesses.get(serviceName)
+    if (procInfo) {
+        procInfo.stoppedManually = true
+        if (procInfo.child && !procInfo.child.killed) {
+            try { procInfo.child.kill("SIGTERM") } catch {}
+        }
+        supervisedProcesses.delete(serviceName)
     }
 }
 

@@ -245,7 +245,13 @@ io.on("connection", (socket) => {
             VITE_PORT: String(allocatedPort),
             HOST: "0.0.0.0",
             BROWSER: "none",
-            NPM_CONFIG_COLOR: "always"
+            NPM_CONFIG_COLOR: "always",
+            NODE_OPTIONS: "--max-old-space-size=128",
+            NPM_CONFIG_PROGRESS: "false",
+            NPM_CONFIG_AUDIT: "false",
+            NPM_CONFIG_FUND: "false",
+            NPM_CONFIG_MAXSOCKETS: "3",
+            NPM_CONFIG_PREFER_OFFLINE: "true"
           }
         }
       )
@@ -311,7 +317,13 @@ io.on("connection", (socket) => {
             VITE_PORT: String(fallbackPort),
             HOST: "0.0.0.0",
             BROWSER: "none",
-            NPM_CONFIG_COLOR: "always"
+            NPM_CONFIG_COLOR: "always",
+            NODE_OPTIONS: "--max-old-space-size=128",
+            NPM_CONFIG_PROGRESS: "false",
+            NPM_CONFIG_AUDIT: "false",
+            NPM_CONFIG_FUND: "false",
+            NPM_CONFIG_MAXSOCKETS: "3",
+            NPM_CONFIG_PREFER_OFFLINE: "true"
           }
         })
         ptyProcess.onData((data) => send(socket, data))
@@ -445,4 +457,12 @@ app.get("/health", (req, res) => {
 server.listen(port, "0.0.0.0", () => {
   connectDb()
   console.log(`terminal service started at ${port}`)
+})
+
+process.on("uncaughtException", (err) => {
+  console.error("[Terminal Uncaught Exception]:", err?.message || err)
+})
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Terminal Unhandled Rejection]:", reason?.message || reason)
 })

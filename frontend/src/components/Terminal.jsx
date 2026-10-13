@@ -83,11 +83,11 @@ function Terminal({ projectId, userId }) {
     }
 
     const socket = io(terminal_url, {
-      transports: ["polling", "websocket"],
+      transports: ["websocket", "polling"],
       reconnectionAttempts: 30,
-      reconnectionDelay: 2500,
-      reconnectionDelayMax: 8000,
-      timeout: 25000,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 6000,
+      timeout: 20000,
     });
 
     let hasShownConnectingNotice = false;

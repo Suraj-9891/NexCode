@@ -157,6 +157,22 @@ app.use("/api/terminal", protect, proxy(() => getTerminalTarget()))
 app.use("/api/payment", protect, proxyWithHeader(process.env.PAYMENT_SERVICE || "http://127.0.0.1:8006"))
 app.get("/api/me", protect, getCurrentUser)
 
+const resolveAllowedOrigin = (req) => {
+    const origin = req?.headers?.origin
+    if (origin) {
+        const clean = origin.replace(/\/+$/, "")
+        if (
+            allowedOrigins.includes(clean) ||
+            clean.endsWith(".vercel.app") ||
+            clean.includes("localhost")
+        ) {
+            return clean
+        }
+        return clean // In production web IDE, mirror the requesting origin with credentials
+    }
+    return cleanFrontendUrl || "http://localhost:5173"
+}
+
 const server = http.createServer(app)
 
 // WebSocket Proxy for Terminal Service
@@ -169,17 +185,17 @@ const socketProxy = httpProxy.createProxyServer({
 socketProxy.on("error", (err, req, res) => {
     console.error("[Terminal Socket Proxy Error]:", err.message || err.code)
     if (res && res.writeHead && !res.headersSent) {
-        const origin = (req && req.headers && req.headers.origin) ? req.headers.origin : "*"
+        const allowedOrigin = resolveAllowedOrigin(req)
         res.writeHead(503, { 
             "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Origin": allowedOrigin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id, x-session-id"
         })
         res.end(JSON.stringify({ 
             message: "Terminal service initializing or waking up",
-            retryAfter: 3
+            retryAfter: 2
         }))
     } else if (res && typeof res.end === "function" && !res.headersSent) {
         res.end()
@@ -188,8 +204,8 @@ socketProxy.on("error", (err, req, res) => {
 
 // Handle preflight OPTIONS explicitly for /socket.io
 app.options("/socket.io*", (req, res) => {
-    const origin = req.headers.origin || "*"
-    res.setHeader("Access-Control-Allow-Origin", origin)
+    const allowedOrigin = resolveAllowedOrigin(req)
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin)
     res.setHeader("Access-Control-Allow-Credentials", "true")
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-user-id, x-session-id")
@@ -199,16 +215,28 @@ app.options("/socket.io*", (req, res) => {
 app.use("/socket.io", async (req, res) => {
     req.url = req.originalUrl
     const terminalPort = getTerminalPort()
+    const allowedOrigin = resolveAllowedOrigin(req)
     
     // Add CORS headers to response preemptively
-    const origin = req.headers.origin || "*"
-    res.setHeader("Access-Control-Allow-Origin", origin)
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin)
     res.setHeader("Access-Control-Allow-Credentials", "true")
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-user-id, x-session-id")
 
-    const isHealthy = await isServiceHealthy(terminalPort, "/health")
+    let isHealthy = await isServiceHealthy(terminalPort, "/health")
     if (!isHealthy) {
-        ensureServiceHealthy("Terminal Service").catch(() => {})
+        // Wait up to 3 seconds for on-demand revival
+        await ensureServiceHealthy("Terminal Service").catch(() => {})
+        isHealthy = await isServiceHealthy(terminalPort, "/health")
     }
+
+    if (!isHealthy) {
+        return res.status(503).json({
+            message: "Terminal service initializing or waking up",
+            retryAfter: 2
+        })
+    }
+
     socketProxy.web(req, res, {
         target: getTerminalTarget()
     })
@@ -381,4 +409,12 @@ server.on("upgrade", async (req, socket, head) => {
 server.listen(port, "0.0.0.0", async () => {
     console.log(`[Gateway] running on port ${port}`)
     await autoStartServices()
+})
+
+process.on("uncaughtException", (err) => {
+    console.error("[Gateway Uncaught Exception]:", err?.message || err)
+})
+
+process.on("unhandledRejection", (reason) => {
+    console.error("[Gateway Unhandled Rejection]:", reason?.message || reason)
 })

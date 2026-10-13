@@ -21,6 +21,7 @@ const execAsync = promisify(exec)
 // Map: projectId -> { process, port, status, logs: string[], startedAt, error }
 // Status values: "idle" | "installing" | "starting" | "running" | "stopped" | "error"
 const activeDevServers = new Map()
+const installingProjects = new Set() // Workspace install mutex
 
 const MAX_LOG_LINES = 150
 
@@ -198,19 +199,39 @@ export const startProjectDevServer = async (projectId) => {
     const hasStartScript = Boolean(pkg.scripts?.start)
     const runScript = hasDevScript ? "dev" : (hasStartScript ? "start" : null)
 
-    // 3. Check node_modules - if missing, run 'npm install' automatically!
+    // 3. Check node_modules - if missing, run 'npm install' automatically with install mutex
     const nodeModulesPath = path.join(cwd, "node_modules")
     const needsInstall = !fsSync.existsSync(nodeModulesPath)
 
-    if (needsInstall) {
+    if (installingProjects.has(cleanId)) {
       serverInfo.status = "installing"
-      appendLog(serverInfo, "[DevServer] Installing dependencies with 'npm install'...")
+      appendLog(serverInfo, "[DevServer] An installation is already in progress for this workspace, waiting...")
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 1000))
+        if (!installingProjects.has(cleanId)) break
+      }
+    } else if (needsInstall) {
+      installingProjects.add(cleanId)
+      serverInfo.status = "installing"
+      appendLog(serverInfo, "[DevServer] Installing dependencies with 'npm install' (lean memory mode)...")
 
       const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm"
       try {
         const { stdout, stderr } = await execAsync(
-          `${npmCmd} install --no-audit --no-fund --prefer-offline`,
-          { cwd, timeout: 120000 }
+          `${npmCmd} install --no-audit --no-fund --no-progress --prefer-offline --maxsockets=3`,
+          { 
+            cwd, 
+            timeout: 120000,
+            env: {
+              ...process.env,
+              NODE_OPTIONS: "--max-old-space-size=128",
+              NPM_CONFIG_PROGRESS: "false",
+              NPM_CONFIG_AUDIT: "false",
+              NPM_CONFIG_FUND: "false",
+              NPM_CONFIG_MAXSOCKETS: "3",
+              NPM_CONFIG_PREFER_OFFLINE: "true"
+            }
+          }
         )
         if (stdout) appendLog(serverInfo, stdout)
         if (stderr) appendLog(serverInfo, stderr)
@@ -220,6 +241,8 @@ export const startProjectDevServer = async (projectId) => {
         serverInfo.error = `npm install failed: ${installErr.message}`
         appendLog(serverInfo, `[Error] ${serverInfo.error}`)
         return { success: false, message: serverInfo.error }
+      } finally {
+        installingProjects.delete(cleanId)
       }
     }
 
@@ -234,7 +257,7 @@ export const startProjectDevServer = async (projectId) => {
     const scriptCmd = String(pkg.scripts?.[runScript] || "")
     const isVite = scriptCmd.includes("vite")
     const spawnArgs = isVite
-      ? ["run", runScript, "--", "--port", String(port), "--host", "0.0.0.0"]
+      ? ["run", runScript, "--", "--port", String(port), "--host", "0.0.0.0", "--cors"]
       : ["run", runScript || "dev"]
 
     const child = spawn(npmExecutable, spawnArgs, {

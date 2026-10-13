@@ -100,9 +100,16 @@ function Preview({ tree, projectId: propProjectId }) {
     }
   };
 
-  // Auto-start once if package.json is detected in tree and dev server is currently offline
+  // Auto-start once if package.json is detected in tree and dev server is not already starting/installing
   useEffect(() => {
-    if (!projectId || hasAutoStartedRef.current || devServerStatus.running) return;
+    if (
+      !projectId || 
+      hasAutoStartedRef.current || 
+      devServerStatus.running || 
+      devServerStatus.status === "installing" || 
+      devServerStatus.status === "starting" ||
+      actionLoading
+    ) return;
 
     const findPackageJson = (items = []) => {
       for (const item of items) {
@@ -116,7 +123,7 @@ function Preview({ tree, projectId: propProjectId }) {
       hasAutoStartedRef.current = true;
       handleStartDevServer();
     }
-  }, [tree, projectId, devServerStatus.running]);
+  }, [tree, projectId, devServerStatus.running, devServerStatus.status, actionLoading]);
 
   // Auto-scroll logs drawer to bottom
   useEffect(() => {

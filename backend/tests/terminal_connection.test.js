@@ -234,3 +234,39 @@ test("Terminal Service: Offline File Service Tolerance ('fetch failed' Resilienc
   }
 })
 
+test("Supervisor: In-Flight Mutex Deduplication Prevents Concurrent Duplicate Spawns", async (t) => {
+  const { spawnService, stopService } = await import("../gateway/utils/serviceManager.js")
+  
+  // Create a mock service definition
+  const mockService = {
+    name: "Mock Service For Mutex",
+    port: 8991,
+    relPath: "../../services/terminal",
+    healthPath: "/health"
+  }
+
+  // Rapidly trigger spawnService twice concurrently
+  const p1 = spawnService(mockService)
+  const p2 = spawnService(mockService)
+  
+  // Both promises must refer to the identical in-flight task promise
+  assert.equal(p1, p2, "Concurrent spawnService calls must return the same deduplicated promise")
+  
+  // Clean up child process cleanly via stopService
+  await p1
+  stopService(mockService.name)
+})
+
+test("Terminal Service: Lean Environment Flags & Heap Limits Configuration", async (t) => {
+  // Read terminal service index.js content to verify that lean npm config and memory limits are passed to the pty shell
+  const fs = await import("fs/promises")
+  const terminalIndexPath = path.resolve(__dirname, "../services/terminal/index.js")
+  const content = await fs.readFile(terminalIndexPath, "utf-8")
+
+  assert.ok(content.includes('NODE_OPTIONS: "--max-old-space-size=128"'), "Terminal shell must constrain V8 heap to 128MB")
+  assert.ok(content.includes('NPM_CONFIG_PROGRESS: "false"'), "Terminal shell must disable npm ANSI redraw progress spinner")
+  assert.ok(content.includes('NPM_CONFIG_MAXSOCKETS: "3"'), "Terminal shell must throttle concurrent npm download sockets")
+  assert.ok(content.includes('NPM_CONFIG_AUDIT: "false"'), "Terminal shell must disable npm audit overhead")
+})
+
+
